@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live TTS</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --fg: #e8eef4;
+      --muted: #8b9aab;
+      --accent: #3d9cf0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: Georgia, "Times New Roman", serif;
+      background: radial-gradient(ellipse at top, #1a2430 0%, var(--bg) 55%);
+      color: var(--fg);
+      padding: 2rem;
+    }
+    main {
+      width: min(40rem, 100%);
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: clamp(1.8rem, 5vw, 2.6rem);
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    #status {
+      color: var(--muted);
+      font-family: system-ui, sans-serif;
+      font-size: 0.9rem;
+      margin-bottom: 0.35rem;
+    }
+    #status.live { color: #6dcea8; }
+    #listeners {
+      color: var(--muted);
+      font-family: system-ui, sans-serif;
+      font-size: 0.95rem;
+      margin: 0 0 2rem;
+    }
+    #listeners strong {
+      color: var(--fg);
+      font-weight: 600;
+    }
+    #now {
+      font-size: clamp(1.15rem, 3vw, 1.5rem);
+      line-height: 1.45;
+      min-height: 4.5rem;
+      opacity: 0.95;
+    }
+    #hint {
+      margin-top: 2rem;
+      color: var(--muted);
+      font-family: system-ui, sans-serif;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="title">Live TTS</h1>
+    <p id="status">Connecting…</p>
+    <p id="listeners"><strong id="listenerCount">0</strong> listening live</p>
+    <p id="now">Waiting for messages…</p>
+    <p id="hint">Keep this tab open. Audio plays here live as Telegram messages arrive.</p>
+  </main>
+  <script>
+    const titleEl = document.getElementById("title");
+    const statusEl = document.getElementById("status");
+    const nowEl = document.getElementById("now");
+    const listenerCountEl = document.getElementById("listenerCount");
+    const queue = [];
+    let playing = false;
+
+    function setStatus(text, live) {
+      statusEl.textContent = text;
+      statusEl.classList.toggle("live", !!live);
+    }
+
+    function setListeners(count) {
+      const n = Number(count) || 0;
+      listenerCountEl.textContent = String(n);
+    }
+
+    async function drain() {
+      if (playing) return;
+      playing = true;
+      while (queue.length) {
+        const item = queue.shift();
+        nowEl.textContent = item.text;
+        const audio = new Audio("data:audio/mpeg;base64," + item.audio);
+        await new Promise((resolve) => {
+          audio.onended = resolve;
+          audio.onerror = resolve;
+          audio.play().catch(resolve);
+        });
+      }
+      playing = false;
+      // Keep showing the last message until the next one arrives
+    }
+
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(proto + "://" + location.host);
+
+      ws.onopen = () => setStatus("Live — connected", true);
+
+      ws.onmessage = (event) => {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (msg.type === "hello") {
+          if (msg.title) {
+            titleEl.textContent = msg.title;
+            document.title = msg.title;
+          }
+          if (msg.listeners != null) setListeners(msg.listeners);
+          return;
+        }
+        if (msg.type === "listeners") {
+          setListeners(msg.count);
+          return;
+        }
+        if (msg.type === "speech" && msg.audio) {
+          queue.push(msg);
+          drain();
+        }
+      };
+
+      ws.onclose = () => {
+        setStatus("Disconnected — retrying…", false);
+        setTimeout(connect, 1500);
+      };
+
+      ws.onerror = () => ws.close();
+    }
+
+    connect();
+  </script>
+</body>
+</html>
