@@ -2,15 +2,11 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
-const { execFile } = require("child_process");
-const { promisify } = require("util");
 const { EdgeTTS } = require("node-edge-tts");
 const { Telegraf } = require("telegraf");
 const express = require("express");
 const { WebSocketServer } = require("ws");
 require("dotenv").config();
-
-const execFileAsync = promisify(execFile);
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const GROUP_ID_RAW = process.env.GROUP_ID ? String(process.env.GROUP_ID).trim() : "";
@@ -240,29 +236,16 @@ function generateSpeech(text, outFile) {
     return tts.ttsPromise(text, outFile);
 }
 
-async function playMp3(filePath) {
-    const abs = path.resolve(filePath).replace(/'/g, "''");
-    const script = `
-    Add-Type -AssemblyName presentationCore
-    $player = New-Object System.Windows.Media.MediaPlayer
-    $player.Open([Uri]::new('${abs}'))
-    $player.Volume = 1
-    $player.Play()
-    $deadline = (Get-Date).AddSeconds(10)
-    while (-not $player.NaturalDuration.HasTimeSpan) {
-      if ((Get-Date) -gt $deadline) { throw 'Timed out waiting for audio duration' }
-      Start-Sleep -Milliseconds 50
-    }
-    Start-Sleep -Seconds ($player.NaturalDuration.TimeSpan.TotalSeconds + 0.4)
-    $player.Stop()
-    $player.Close()
-  `;
-    await execFileAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
-        windowsHide: true,
-    });
-}
-
 function enqueueSpeech(speechText) {
+    // Drop dead sockets, then skip TTS if nobody is listening on the web page
+    for (const ws of streamClients) {
+        if (ws.readyState !== 1) streamClients.delete(ws);
+    }
+    if (streamClients.size === 0) {
+        console.log(`[skip] no listeners — not converting: ${speechText}`);
+        return;
+    }
+
     fileCounter += 1;
     const id = fileCounter;
     const file = path.join(TMP_DIR, `msg-${id}.mp3`);
@@ -285,20 +268,25 @@ async function drainPlayQueue() {
     while (playQueue.length > 0) {
         const job = playQueue.shift();
         try {
+            // If everyone left while this was generating, drop it
+            for (const ws of streamClients) {
+                if (ws.readyState !== 1) streamClients.delete(ws);
+            }
+            if (streamClients.size === 0) {
+                console.log(`[skip] #${job.id} no listeners left — dropping`);
+                await job.ready.catch(() => {});
+                continue;
+            }
+
             await job.ready;
             console.log(`[play] #${job.id}: ${job.speechText}`);
 
             const audio = fs.readFileSync(job.file).toString("base64");
             broadcastSpeech({ type: "speech", id: job.id, text: job.speechText, audio });
-
-            // If a browser is connected, it plays the audio. Otherwise play on this laptop.
-            if (streamClients.size === 0) {
-                await playMp3(job.file);
-            }
         } catch (err) {
             console.error(`[error] #${job.id}:`, err.message || err);
         } finally {
-            fs.promises.unlink(job.file).catch(() => { });
+            fs.promises.unlink(job.file).catch(() => {});
         }
     }
 
